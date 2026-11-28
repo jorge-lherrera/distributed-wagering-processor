@@ -33,18 +33,8 @@ export class WalletLedgerEntry {
 
   static create(props: CreateLedgerEntryProps): WalletLedgerEntry {
     const entry = WalletLedgerEntry.rehydrate(props);
-    if (!entry.money.isPositive()) {
-      throw new InvariantViolationError('Ledger entry amount must be positive');
-    }
-    if (entry.balanceBefore.isNegative() || entry.balanceAfter.isNegative()) {
-      throw new InvariantViolationError('Ledger entry balances must not be negative');
-    }
-    if (!Number.isInteger(entry.walletVersion) || entry.walletVersion < 1) {
-      throw new InvariantViolationError('Ledger entry wallet version must be a positive integer');
-    }
-    if (!entry.isBalanced()) {
-      throw new InvariantViolationError('Ledger entry arithmetic does not balance');
-    }
+    entry.assertAmounts();
+    entry.assertSequence();
     return entry;
   }
 
@@ -65,5 +55,23 @@ export class WalletLedgerEntry {
   isBalanced(): boolean {
     const signed = this.direction === LedgerDirection.Credit ? this.money : this.money.negate();
     return this.balanceBefore.add(signed).equals(this.balanceAfter);
+  }
+
+  private assertAmounts(): void {
+    if (!this.money.isPositive()) {
+      throw new InvariantViolationError('Ledger entry amount must be positive');
+    }
+    if (this.balanceBefore.isNegative() || this.balanceAfter.isNegative()) {
+      throw new InvariantViolationError('Ledger entry balances must not be negative');
+    }
+  }
+
+  private assertSequence(): void {
+    if (!Number.isInteger(this.walletVersion) || this.walletVersion < 1) {
+      throw new InvariantViolationError('Ledger entry wallet version must be a positive integer');
+    }
+    if (!this.isBalanced()) {
+      throw new InvariantViolationError('Ledger entry arithmetic does not balance');
+    }
   }
 }

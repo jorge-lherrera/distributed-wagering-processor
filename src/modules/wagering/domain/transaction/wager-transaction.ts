@@ -110,6 +110,31 @@ const REFERENCE_ALLOWED: ReadonlySet<WagerTransactionKind> = new Set([
   WagerTransactionKind.Rollback,
 ]);
 
+function assertProviderKind(props: CreateWagerTransactionProps): void {
+  if ((props.kind as WagerTransactionKind) === WagerTransactionKind.Opening) {
+    throw new DomainValidationError('OPENING transactions are internal');
+  }
+}
+
+function assertReference(props: CreateWagerTransactionProps): void {
+  const reference = props.referenceExternalTransactionId;
+  if (REFERENCE_REQUIRED.has(props.kind) && reference === undefined) {
+    throw new DomainValidationError(`${props.kind} requires referenceExternalTransactionId`);
+  }
+  if (reference !== undefined && !REFERENCE_ALLOWED.has(props.kind)) {
+    throw new DomainValidationError(`${props.kind} does not accept a reference`);
+  }
+  if (reference === props.externalTransactionId) {
+    throw new DomainValidationError('A transaction cannot reference itself');
+  }
+}
+
+function assertAmount(props: CreateWagerTransactionProps): void {
+  if (props.kind !== WagerTransactionKind.Loss && !props.money.isPositive()) {
+    throw new DomainValidationError(`${props.kind} amount must be greater than zero`);
+  }
+}
+
 export class WagerTransaction {
   private constructor(
     public readonly id: string,
@@ -135,22 +160,9 @@ export class WagerTransaction {
   ) {}
 
   static create(props: CreateWagerTransactionProps): WagerTransaction {
-    if ((props.kind as WagerTransactionKind) === WagerTransactionKind.Opening) {
-      throw new DomainValidationError('OPENING transactions are internal');
-    }
-    const reference = props.referenceExternalTransactionId;
-    if (REFERENCE_REQUIRED.has(props.kind) && reference === undefined) {
-      throw new DomainValidationError(`${props.kind} requires referenceExternalTransactionId`);
-    }
-    if (reference !== undefined && !REFERENCE_ALLOWED.has(props.kind)) {
-      throw new DomainValidationError(`${props.kind} does not accept a reference`);
-    }
-    if (reference !== undefined && reference === props.externalTransactionId) {
-      throw new DomainValidationError('A transaction cannot reference itself');
-    }
-    if (props.kind !== WagerTransactionKind.Loss && !props.money.isPositive()) {
-      throw new DomainValidationError(`${props.kind} amount must be greater than zero`);
-    }
+    assertProviderKind(props);
+    assertReference(props);
+    assertAmount(props);
     return new WagerTransaction(
       props.id,
       props.providerId,
@@ -163,7 +175,7 @@ export class WagerTransaction {
       props.gameId,
       props.kind,
       props.money,
-      reference,
+      props.referenceExternalTransactionId,
       props.createdAt,
       WagerTransactionStatus.Pending,
       undefined,
