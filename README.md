@@ -89,8 +89,14 @@ bun run test:resilience    # injected crashes, restarts, SIGTERM
 bun run test               # everything
 ```
 
-`bun run test:compose` runs every suite inside a Linux container of the compose network; use it
-for the `SIGTERM` test, which is skipped on Windows because POSIX signals are not delivered there.
+`bun run test:compose` runs every suite, unit tests included, inside a Linux container. It uses its
+own Compose project (`wagering-test`, with its own database, queues and host ports 55432 and
+54567), so it can run while the stack above is up. Use it for the `SIGTERM` test, which is skipped
+on Windows because POSIX signals are not delivered there.
+
+Suites run from the host share the database with the stack: stop the application services first
+(`docker compose stop app-1 app-2 app-3`), or their workers pick up the outbox rows and pending
+references the tests are waiting for.
 
 Every test that touches the database ends by asserting `wallet.balance == balance rebuilt from
 the ledger` for the wallets it used.
