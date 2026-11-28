@@ -25,7 +25,7 @@
     "test:integration": "bun test --timeout 120000 test/integration",
     "test:concurrency": "bun test --timeout 120000 test/concurrency",
     "test:resilience": "bun test --timeout 120000 test/resilience",
-    "test:compose": "docker compose --profile test run --rm --build test"
+    "test:compose": "POSTGRES_PORT=55432 MINISTACK_PORT=54567 docker compose -p wagering-test --profile test run --rm --build test bun test --timeout 120000 src test"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "3.1178.0",
