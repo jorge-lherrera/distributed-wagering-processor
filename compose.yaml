@@ -6,7 +6,8 @@ x-runtime-env: &runtime-env
   AWS_SECRET_ACCESS_KEY: test
   SQS_ENDPOINT: http://ministack:4566
   SQS_REGION: us-east-1
-  SQS_MAX_RECEIVE_COUNT: ${SQS_MAX_RECEIVE_COUNT:-5}
+  SQS_MAX_ATTEMPTS: ${SQS_MAX_ATTEMPTS:-5}
+  SQS_REDRIVE_MAX_RECEIVE_COUNT: ${SQS_REDRIVE_MAX_RECEIVE_COUNT:-50}
   PENDING_REFERENCE_TTL_MS: ${PENDING_REFERENCE_TTL_MS:-300000}
 
 x-app: &app
@@ -57,9 +58,18 @@ services:
   ministack:
     image: ministackorg/ministack:1.5.45@sha256:fff1ea43e5cfd65726fc76ddcfa1c0cf8ca05048ee00ef6c91a927e22d882e34
     restart: unless-stopped
+    environment:
+      SQS_REDRIVE_MAX_RECEIVE_COUNT: ${SQS_REDRIVE_MAX_RECEIVE_COUNT:-50}
+    volumes:
+      - ./docker/ministack/ready.d:/etc/localstack/init/ready.d:ro
     ports:
       - "127.0.0.1:${MINISTACK_PORT:-4567}:4566"
     healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as r; r.urlopen('http://localhost:4566/_ministack/ready')"
       interval: 5s
       timeout: 3s
       retries: 10
