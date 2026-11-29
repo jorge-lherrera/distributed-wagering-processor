@@ -111,8 +111,15 @@ export class Wallet {
     return this.apply(LedgerDirection.Debit, money, movement);
   }
 
-  credit(money: Money, movement: BalanceMovement): WalletLedgerEntry {
+  canCredit(money: Money): boolean {
     this.assertSameCurrency(money);
+    return this._balance.add(money).isWithinRange();
+  }
+
+  credit(money: Money, movement: BalanceMovement): WalletLedgerEntry {
+    if (!this.canCredit(money)) {
+      throw new InvariantViolationError('Credit would exceed the maximum representable balance');
+    }
     return this.apply(LedgerDirection.Credit, money, movement);
   }
 

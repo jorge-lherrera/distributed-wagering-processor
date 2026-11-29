@@ -59,6 +59,13 @@ describe('Money', () => {
     expect(() => Money.from({ amount: '1.00', currency })).toThrow(InvalidMoneyError);
   });
 
+  test('knows whether a result still fits the storable range of numeric(19,2)', () => {
+    const max = brl('99999999999999999.99');
+    expect(max.isWithinRange()).toBe(true);
+    expect(max.negate().isWithinRange()).toBe(true);
+    expect(max.add(brl('0.01')).isWithinRange()).toBe(false);
+  });
+
   test('operations across currencies raise a domain error', () => {
     const usd = Money.from({ amount: '1.00', currency: 'USD' });
     expect(() => brl('1.00').add(usd)).toThrow(CurrencyMismatchError);

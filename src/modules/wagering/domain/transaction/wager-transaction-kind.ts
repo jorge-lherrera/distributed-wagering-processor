@@ -31,6 +31,7 @@ export enum WagerTransactionStatus {
 export enum FailureCode {
   InsufficientFunds = 'INSUFFICIENT_FUNDS',
   ReversalWouldOverdraw = 'REVERSAL_WOULD_OVERDRAW',
+  BalanceLimitExceeded = 'BALANCE_LIMIT_EXCEEDED',
   CurrencyMismatch = 'CURRENCY_MISMATCH',
   WalletPlayerMismatch = 'WALLET_PLAYER_MISMATCH',
   ReferenceNotFound = 'REFERENCE_NOT_FOUND',
