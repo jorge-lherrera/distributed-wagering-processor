@@ -12,6 +12,7 @@ import {
   InvalidRequestError,
   NotFoundError,
   TransientInfrastructureError,
+  UniqueConstraintViolationError,
 } from '../../application/errors';
 import { DomainValidationError } from '../../domain/domain-error';
 import { RequestValidationError } from './zod-validation.pipe';
@@ -80,6 +81,14 @@ function applicationProblem(exception: unknown): Problem | undefined {
   }
   if (exception instanceof ConflictError) {
     return { status: 409, code: exception.code, title: 'Conflict', detail: exception.message };
+  }
+  if (exception instanceof UniqueConstraintViolationError) {
+    return {
+      status: 409,
+      code: 'CONFLICT',
+      title: 'Conflict',
+      detail: 'The request conflicts with a resource created concurrently',
+    };
   }
   if (exception instanceof TransientInfrastructureError) {
     return {

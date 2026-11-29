@@ -41,7 +41,10 @@ export abstract class WagerTransactionRepository {
   abstract insert(transaction: WagerTransaction): Promise<void>;
   abstract update(transaction: WagerTransaction): Promise<void>;
   abstract findById(id: string): Promise<WagerTransaction | undefined>;
-  abstract findByIdempotencyKey(idempotencyKey: string): Promise<WagerTransaction | undefined>;
+  abstract findByIdempotencyKey(
+    providerId: string,
+    idempotencyKey: string,
+  ): Promise<WagerTransaction | undefined>;
   abstract findByExternalId(
     providerId: string,
     externalTransactionId: string,
@@ -56,18 +59,32 @@ export abstract class WagerTransactionRepository {
 
 export type Channel = 'http' | 'sqs' | 'worker';
 
+export interface SettlementReport {
+  transactionId: string;
+  walletId: string;
+  providerId: string;
+  kind: WagerTransactionKind;
+  status: WagerTransactionStatus;
+  failureCode: FailureCode | undefined;
+  channel: Channel;
+  correlationId: string | undefined;
+  messageId: string | undefined;
+  durationSeconds: number;
+}
+
+export interface ReplayReport {
+  transactionId: string;
+  walletId: string;
+  providerId: string;
+  status: WagerTransactionStatus;
+  channel: Channel;
+  correlationId: string;
+  messageId: string | undefined;
+}
+
 export abstract class WageringTelemetry {
-  abstract transactionSettled(
-    kind: WagerTransactionKind,
-    status: WagerTransactionStatus,
-    channel: Channel,
-    durationSeconds: number,
-  ): void;
+  abstract transactionSettled(report: SettlementReport): void;
+  abstract idempotentReplay(report: ReplayReport): void;
   abstract duplicateDetected(layer: 'idempotency' | 'inbox'): void;
-  abstract transactionRejected(
-    transactionId: string,
-    walletId: string,
-    failureCode: FailureCode,
-  ): void;
   abstract reconciliationDivergence(walletId: string, difference: string): void;
 }

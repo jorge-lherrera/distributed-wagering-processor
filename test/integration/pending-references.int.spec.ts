@@ -77,6 +77,52 @@ describe('out-of-order references', () => {
     expect(events).toContain('WagerTransactionPendingReference');
   });
 
+  test('while waiting, a replay returns the balance seen on arrival; the final events keep the request correlation id', async () => {
+    const w = await wallet('100.00');
+    const correlationId = `corr-${newId()}`;
+    const bet = wager(w, 'BET', '10.00');
+    const rollback = wager(w, 'ROLLBACK', '10.00', {
+      referenceExternalTransactionId: bet.externalTransactionId,
+    });
+    const key = `${rollback.providerId}:${rollback.externalTransactionId}`;
+    const first = await request(base(0), 'POST', '/wagering/transactions', rollback, {
+      'Idempotency-Key': key,
+      'X-Correlation-Id': correlationId,
+    });
+    expect(first.body).toMatchObject({
+      status: 'PENDING_REFERENCE',
+      balance: { amount: '100.00' },
+    });
+    const transactionId = String(first.body['transactionId']);
+    expect((await submit(base(1), wager(w, 'WIN', '40.00'))).status).toBe(201);
+    await eventually(
+      () => statusOf(transactionId),
+      (body) => Number(body['attempts']) >= 1,
+    );
+    const replay = await submit(base(2), rollback, key);
+    expect(replay.body).toMatchObject({
+      status: 'PENDING_REFERENCE',
+      idempotentReplay: true,
+      balance: { amount: '100.00' },
+    });
+    expect((await submit(base(0), bet)).status).toBe(201);
+    await eventually(
+      () => statusOf(transactionId),
+      (body) => body['status'] === 'PROCESSED',
+    );
+    const correlations: { event_type: string; correlation_id: string }[] = await sql`
+      SELECT event_type, payload->>'correlationId' AS correlation_id
+      FROM outbox_messages
+      WHERE payload->'data'->>'transactionId' = ${transactionId}
+      ORDER BY position`;
+    expect(correlations.map((row) => row.event_type)).toEqual([
+      'WagerTransactionPendingReference',
+      'WagerTransactionProcessed',
+      'WalletBalanceChanged',
+    ]);
+    expect(correlations.every((row) => row.correlation_id === correlationId)).toBe(true);
+  });
+
   test('REFUND delivered by SQS before its BET converges to the same final state', async () => {
     const w = await wallet('100.00');
     const bet = wager(w, 'BET', '15.00');

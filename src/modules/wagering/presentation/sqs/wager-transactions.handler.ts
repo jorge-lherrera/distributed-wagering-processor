@@ -13,6 +13,7 @@ import { ProcessWagerTransactionUseCase } from '../../application/commands/proce
 import { computePayloadHash } from '../../application/payload-hash';
 import { toWagerTransactionInput } from '../wager-input.mapper';
 import {
+  idempotencyKeySchema,
   identifierSchema,
   wagerTransactionFieldsSchema,
   withReferenceRules,
@@ -25,7 +26,7 @@ const messageSchema = z.strictObject({
   type: z.literal(WAGER_TRANSACTION_REQUESTED),
   occurredAt: z.iso.datetime({ offset: true }),
   data: withReferenceRules(
-    wagerTransactionFieldsSchema.extend({ idempotencyKey: identifierSchema.max(255) }),
+    wagerTransactionFieldsSchema.extend({ idempotencyKey: idempotencyKeySchema }),
   ),
 });
 
@@ -62,17 +63,17 @@ export class WagerTransactionsSqsHandler extends InboundMessageHandler implement
           payloadHash: computePayloadHash({ type: parsed.type, data: parsed.data }),
         },
       });
-      this.logger.log(
-        {
-          messageId: parsed.messageId,
-          providerId: data.providerId,
-          walletId: data.walletId,
-          ...(outcome.type === 'result'
-            ? { transactionId: outcome.result.transactionId, status: outcome.result.status }
-            : { duplicate: true }),
-        },
-        'Wager transaction message processed',
-      );
+      if (outcome.type === 'duplicate-message') {
+        this.logger.log(
+          {
+            correlationId: parsed.messageId,
+            messageId: parsed.messageId,
+            providerId: data.providerId,
+            walletId: data.walletId,
+          },
+          'Duplicate message ignored by the inbox',
+        );
+      }
     } catch (error) {
       throw this.classify(error);
     }

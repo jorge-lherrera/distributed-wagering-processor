@@ -128,8 +128,11 @@ export class MikroOrmWagerTransactionRepository extends WagerTransactionReposito
     return this.findOne({ id });
   }
 
-  async findByIdempotencyKey(idempotencyKey: string): Promise<WagerTransaction | undefined> {
-    return this.findOne({ idempotencyKey });
+  async findByIdempotencyKey(
+    providerId: string,
+    idempotencyKey: string,
+  ): Promise<WagerTransaction | undefined> {
+    return this.findOne({ providerId, idempotencyKey });
   }
 
   async findByExternalId(

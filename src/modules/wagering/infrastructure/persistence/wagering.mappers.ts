@@ -61,6 +61,7 @@ export function transactionToDomain(row: Row<WagerTransactionRecord>): WagerTran
     money: money(row.amount, row.currency),
     referenceExternalTransactionId: toOptional(row.referenceExternalTransactionId),
     createdAt: toDate(row.createdAt),
+    correlationId: toOptional(row.correlationId),
     status: row.status as WagerTransactionStatus,
     referenceTransactionId: toOptional(row.referenceTransactionId),
     failureCode: toOptional(row.failureCode) as FailureCode | undefined,
@@ -109,6 +110,7 @@ export function transactionToRecord(transaction: WagerTransaction): WagerTransac
     amount: transaction.money.amount,
     currency: transaction.money.currency,
     referenceExternalTransactionId: transaction.referenceExternalTransactionId ?? null,
+    correlationId: transaction.correlationId ?? null,
     createdAt: transaction.createdAt,
     ...transactionStateToRecord(transaction),
   };
