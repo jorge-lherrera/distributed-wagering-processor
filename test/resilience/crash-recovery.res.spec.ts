@@ -131,13 +131,14 @@ describe('crash recovery', () => {
     const w = await openWallet(api.baseUrl, '100.00');
     touched.push(w.walletId);
     await submit(api.baseUrl, wager(w, 'BET', '10.00'));
-    const crashing = await launch('crash-outbox-publisher', queues, ['outbox'], {
-      FAULT_INJECTION: 'true',
-      FAULT_POINTS: 'outbox:after-publish-before-mark',
-    }).catch(() => undefined);
-    if (crashing !== undefined) {
-      expect(await crashing.exited()).toBe(137);
-    }
+    const crashing = await AppInstance.spawnExpectingExit({
+      name: 'crash-outbox-publisher',
+      queues,
+      workers: ['outbox'],
+      env: { FAULT_INJECTION: 'true', FAULT_POINTS: 'outbox:after-publish-before-mark' },
+    });
+    instances.push(crashing);
+    expect(await crashing.exited()).toBe(137);
     const expected: { id: string }[] =
       await sql`SELECT id FROM outbox_messages WHERE aggregate_id = ${w.walletId}`;
     const [pending] = (await sql`SELECT COUNT(*)::int AS n FROM outbox_messages
@@ -180,6 +181,15 @@ describe('crash recovery', () => {
     touched.push(...wallets.map((w) => w.walletId));
     const bets = wallets.flatMap((w) => Array.from({ length: 10 }, () => wager(w, 'BET', '7.00')));
     await sendInOrder(queues, bets.slice(0, 21));
+    await eventually(
+      async () =>
+        (
+          await Promise.all(wallets.map((w) => countLedgerEntries(sql, w.walletId, 'DEBIT')))
+        ).reduce((total, count) => total + count, 0),
+      (debited) => debited >= 3,
+      20_000,
+      20,
+    );
     await (cluster[1] as AppInstance).kill();
     await sendInOrder(queues, bets.slice(21));
     const httpRetries = await Promise.allSettled(
@@ -208,17 +218,19 @@ describe('crash recovery', () => {
   }, 120_000);
 
   test.skipIf(process.platform === 'win32')(
-    'SIGTERM finishes in-flight work, releases the rest and exits cleanly',
+    'SIGTERM finishes the in-flight message, releases the rest at once and drains cleanly',
     async () => {
       const queues = await createTestQueues(sqs, 'sigterm');
       const api = await launch('sigterm-api', queues, []);
       const w = await openWallet(api.baseUrl, '500.00');
       touched.push(w.walletId);
-      const worker = await launch('sigterm-worker', queues, [
-        'consumer',
-        'outbox',
-        'pending-references',
-      ]);
+      const worker = await launch('sigterm-worker', queues, ['consumer'], {
+        DATABASE_LOCK_TIMEOUT_MS: '10000',
+        DATABASE_STATEMENT_TIMEOUT_MS: '15000',
+      });
+      const blocker = await sql.reserve();
+      await blocker`BEGIN`;
+      await blocker`SELECT id FROM wallets WHERE id = ${w.walletId} FOR UPDATE`;
       for (let index = 0; index < 30; index += 1) {
         await sendCommand(
           sqs,
@@ -227,15 +239,37 @@ describe('crash recovery', () => {
           w.walletId,
         );
       }
-      await Bun.sleep(300);
-      const startedAt = Date.now();
-      expect([0, 143]).toContain(await worker.stop());
-      expect(Date.now() - startedAt).toBeLessThan(8_000);
+      await eventually(
+        async () =>
+          (
+            (await sql`SELECT COUNT(*)::int AS n FROM pg_stat_activity
+                       WHERE wait_event_type = 'Lock' AND datname = current_database()`) as {
+              n: number;
+            }[]
+          )[0]?.n ?? 0,
+        (waiting) => waiting >= 1,
+        20_000,
+      );
+      const stoppedAt = Date.now();
+      const exit = worker.stop();
+      await eventually(
+        () => worker.log(),
+        (log) => log.includes('SQS consumer draining'),
+        5_000,
+        50,
+      );
+      await blocker`ROLLBACK`;
+      await blocker.release();
+      expect([0, 143]).toContain(await exit);
+      expect(Date.now() - stoppedAt).toBeLessThan(8_000);
+      expect(await worker.log()).toMatch(/"drained":true.*SQS consumer stopped/);
+      expect(await countLedgerEntries(sql, w.walletId, 'DEBIT')).toBe(1);
+
       await launch('sigterm-successor', queues, ['consumer']);
       await eventually(
         () => walletBalance(sql, w.walletId),
         (balance) => balance === '350.00',
-        60_000,
+        20_000,
       );
       expect(await countLedgerEntries(sql, w.walletId, 'DEBIT')).toBe(30);
     },
