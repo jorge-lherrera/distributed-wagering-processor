@@ -51,6 +51,21 @@ function ledgerInsert(
        VALUES ('${id}', '${wallet.walletId}', '${betId}', ${version}, 'DEBIT', ${amount}, 'BRL', ${before}, ${after}, now())`;
 }
 
+function processedBet(id: string): string {
+  return `INSERT INTO wager_transactions
+         (id, provider_id, external_transaction_id, idempotency_key, payload_hash, wallet_id, player_id,
+          round_id, game_id, kind, amount, currency, status, processed_at, created_at)
+       VALUES ('${id}', 'p', '${id}', '${id}', 'h', '${wallet.walletId}', '${wallet.playerId}',
+               'r', 'g', 'BET', 10, 'BRL', 'PROCESSED', now(), now())`;
+}
+
+function entryFor(transactionId: string, direction: string, currency: string): string {
+  const after = direction === 'DEBIT' ? 80 : 100;
+  return `INSERT INTO wallet_ledger_entries
+         (id, wallet_id, transaction_id, wallet_version, direction, amount, currency, balance_before, balance_after, created_at)
+       VALUES ('${newId()}', '${wallet.walletId}', '${transactionId}', 99, '${direction}', 10, '${currency}', 90, ${after}, now())`;
+}
+
 beforeAll(async () => {
   owner = ownerSql();
   application = appSql();
@@ -147,7 +162,34 @@ describe('schema guarantees under direct SQL (owner role)', () => {
        SELECT '${newId()}', provider_id, external_transaction_id || '-x', idempotency_key, payload_hash, wallet_id,
               player_id, round_id, game_id, 'LOSS', 0, currency, 'PENDING', now()
        FROM wager_transactions WHERE id = '${betId}'`,
-      /uq_wager_transactions__idempotency_key/,
+      /uq_wager_transactions__provider_idempotency_key/,
+    );
+  });
+
+  test('a ledger entry uses the wallet currency and the direction its transaction implies', async () => {
+    const usd = newId();
+    await rejects(
+      owner,
+      `${processedBet(usd)}; ${entryFor(usd, 'DEBIT', 'USD')}`,
+      /fk_wallet_ledger_entries__wallet_currency/,
+    );
+    const credit = newId();
+    await rejects(
+      owner,
+      `${processedBet(credit)}; ${entryFor(credit, 'CREDIT', 'BRL')}`,
+      /must be a DEBIT for a BET transaction/,
+    );
+  });
+
+  test('a processed balance-moving transaction without its ledger entry fails at commit', async () => {
+    await rejects(owner, processedBet(newId()), /has no ledger entry/);
+  });
+
+  test('the correlation id of a transaction is immutable', async () => {
+    await rejects(
+      owner,
+      `UPDATE wager_transactions SET correlation_id = 'other' WHERE id = '${betId}'`,
+      /immutable/,
     );
   });
 
@@ -189,6 +231,12 @@ describe('application role privileges', () => {
       /permission denied/,
     );
     await rejects(application, `DELETE FROM outbox_messages`, /permission denied/);
+    await rejects(application, `DELETE FROM message_delivery_failures`, /permission denied/);
+    await rejects(
+      application,
+      `UPDATE wager_transactions SET correlation_id = 'other' WHERE id = '${betId}'`,
+      /permission denied/,
+    );
   });
 });
 
@@ -209,16 +257,19 @@ describe('migrations', () => {
       expect(runMigrator('up', url.toString()).code).toBe(0);
       expect(await tables()).toEqual([
         'inbox_messages',
+        'message_delivery_failures',
         'outbox_messages',
         'wager_transactions',
         'wallet_ledger_entries',
         'wallets',
       ]);
       expect(runMigrator('down', url.toString()).code).toBe(0);
+      expect(await tables()).toHaveLength(5);
+      expect(runMigrator('down', url.toString()).code).toBe(0);
       expect(runMigrator('down', url.toString()).code).toBe(0);
       expect(await tables()).toEqual([]);
       expect(runMigrator('up', url.toString()).code).toBe(0);
-      expect(await tables()).toHaveLength(5);
+      expect(await tables()).toHaveLength(6);
       expect(JSON.parse(runMigrator('pending', url.toString()).output)).toEqual([]);
     } finally {
       await scratch.close();
