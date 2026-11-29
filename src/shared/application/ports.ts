@@ -17,4 +17,5 @@ export abstract class UnitOfWork {
 
 export abstract class FaultInjector {
   abstract hit(point: string): void;
+  abstract fail(point: string): void;
 }

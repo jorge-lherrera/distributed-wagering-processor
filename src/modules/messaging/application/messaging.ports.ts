@@ -13,6 +13,10 @@ export abstract class InboxRepository {
   abstract register(receipt: InboxReceipt, at: Date): Promise<InboxRegistration>;
 }
 
+export abstract class DeliveryFailureRepository {
+  abstract recordFailure(consumerName: string, messageId: string, at: Date): Promise<number>;
+}
+
 export abstract class OutboxRepository {
   abstract add(messages: readonly OutboxMessage[]): Promise<void>;
   abstract claimDue(now: Date, limit: number): Promise<OutboxMessage[]>;

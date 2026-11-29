@@ -2,6 +2,7 @@ import { MikroOrmModule } from '@mikro-orm/nestjs';
 import { Module } from '@nestjs/common';
 import { MessageHandlerRegistry } from './application/message-handler.registry';
 import {
+  DeliveryFailureRepository,
   EventOutbox,
   EventPublisher,
   InboxRepository,
@@ -11,6 +12,7 @@ import { OutboxEventRecorder } from './application/outbox-event-recorder';
 import { OutboxPublisherWorker } from './infrastructure/outbox-publisher.worker';
 import {
   InboxSchema,
+  MikroOrmDeliveryFailureRepository,
   MikroOrmInboxRepository,
   MikroOrmOutboxRepository,
   OutboxSchema,
@@ -23,6 +25,7 @@ import { SqsEventPublisher } from './infrastructure/sqs/sqs-event.publisher';
   providers: [
     { provide: InboxRepository, useClass: MikroOrmInboxRepository },
     { provide: OutboxRepository, useClass: MikroOrmOutboxRepository },
+    { provide: DeliveryFailureRepository, useClass: MikroOrmDeliveryFailureRepository },
     {
       provide: EventOutbox,
       useFactory: (outbox: OutboxRepository) => new OutboxEventRecorder(outbox),

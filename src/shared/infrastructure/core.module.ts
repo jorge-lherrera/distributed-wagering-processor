@@ -31,6 +31,12 @@ export class ProcessFaultInjector extends FaultInjector {
       process.exit(CRASH_EXIT_CODE);
     }
   }
+
+  fail(point: string): void {
+    if (this.points.has(point)) {
+      throw new Error(`Injected failure at ${point}`);
+    }
+  }
 }
 
 @Injectable()

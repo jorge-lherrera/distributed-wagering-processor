@@ -9,7 +9,7 @@ if (endpoint === undefined) {
 const commandsQueue = process.env['SQS_COMMANDS_QUEUE'] ?? 'wager-transactions.fifo';
 const commandsDlq = process.env['SQS_COMMANDS_DLQ'] ?? 'wager-transactions-dlq.fifo';
 const eventsQueue = process.env['SQS_EVENTS_QUEUE'] ?? 'wager-events.fifo';
-const maxReceiveCount = process.env['SQS_MAX_RECEIVE_COUNT'] ?? '5';
+const redriveMaxReceiveCount = process.env['SQS_REDRIVE_MAX_RECEIVE_COUNT'] ?? '50';
 const visibilityTimeout = process.env['SQS_VISIBILITY_TIMEOUT_SECONDS'] ?? '30';
 
 const sqs = new SQSClient({ endpoint, region: process.env['SQS_REGION'] ?? 'us-east-1' });
@@ -44,7 +44,7 @@ async function main(): Promise<void> {
     VisibilityTimeout: visibilityTimeout,
     RedrivePolicy: JSON.stringify({
       deadLetterTargetArn: dlqArn,
-      maxReceiveCount: Number(maxReceiveCount) + 1,
+      maxReceiveCount: Number(redriveMaxReceiveCount),
     }),
   });
   await createQueue(eventsQueue, { ...FIFO, MessageRetentionPeriod: RETENTION_SECONDS });

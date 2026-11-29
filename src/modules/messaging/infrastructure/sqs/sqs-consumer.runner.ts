@@ -12,19 +12,21 @@ import {
   Logger,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
-import { FaultInjector } from '../../../../shared/application/ports';
+import { Clock, FaultInjector, UnitOfWork } from '../../../../shared/application/ports';
 import { RuntimeSettings } from '../../../../shared/infrastructure/core.module';
 import { MetricsRegistry } from '../../../../shared/infrastructure/metrics/metrics.registry';
 import { QueueUrls, SqsSettings } from '../../../../shared/infrastructure/sqs/sqs.module';
 import { sleepUnlessAborted } from '../../../../shared/infrastructure/worker-loop';
 import { MessageHandlerRegistry } from '../../application/message-handler.registry';
 import {
+  DeliveryFailureRepository,
   type InboundMessageHandler,
   PermanentMessageError,
 } from '../../application/messaging.ports';
 
 const MAX_BATCH = 10;
 const RECEIVE_ERROR_DELAY_MS = 1_000;
+const LOOP_ERROR_DELAY_MS = 1_000;
 const MAX_VISIBILITY_BACKOFF_SECONDS = 60;
 
 type Disposition = 'acked' | 'retry' | 'dead-lettered' | 'released';
@@ -46,12 +48,16 @@ export class SqsConsumerRunner implements OnApplicationBootstrap, BeforeApplicat
   private readonly logger = new Logger(SqsConsumerRunner.name);
   private readonly controller = new AbortController();
   private loops: Promise<void>[] = [];
+  private releasedMessages = 0;
 
   constructor(
     private readonly sqs: SQSClient,
     private readonly urls: QueueUrls,
     private readonly sqsSettings: SqsSettings,
     private readonly registry: MessageHandlerRegistry,
+    private readonly deliveryFailures: DeliveryFailureRepository,
+    private readonly uow: UnitOfWork,
+    private readonly clock: Clock,
     private readonly faults: FaultInjector,
     private readonly metrics: MetricsRegistry,
     private readonly settings: RuntimeSettings,
@@ -68,14 +74,35 @@ export class SqsConsumerRunner implements OnApplicationBootstrap, BeforeApplicat
   }
 
   async beforeApplicationShutdown(): Promise<void> {
+    if (this.loops.length === 0) {
+      return;
+    }
     this.controller.abort();
-    await Promise.race([Promise.all(this.loops), Bun.sleep(this.settings.shutdownTimeoutMs)]);
+    this.logger.log('SQS consumer draining: in-flight messages finish, the rest are released');
+    const drained = await Promise.race([
+      Promise.all(this.loops).then(() => true),
+      Bun.sleep(this.settings.shutdownTimeoutMs).then(() => false),
+    ]);
+    this.logger.log(
+      { drained, releasedMessages: this.releasedMessages },
+      drained
+        ? 'SQS consumer stopped'
+        : 'SQS consumer stop timed out; unfinished messages reappear after their visibility timeout',
+    );
   }
 
   private async consume(target: ConsumerTarget): Promise<void> {
     const { signal } = this.controller;
     while (!signal.aborted) {
-      await this.processBatch(target, await this.receive(target, signal));
+      try {
+        await this.processBatch(target, await this.receive(target, signal));
+      } catch (error) {
+        this.logger.error(
+          { queue: target.queueName, err: error instanceof Error ? error : undefined },
+          'Consumer iteration failed; the loop keeps running',
+        );
+        await sleepUnlessAborted(LOOP_ERROR_DELAY_MS, signal);
+      }
     }
   }
 
@@ -125,6 +152,7 @@ export class SqsConsumerRunner implements OnApplicationBootstrap, BeforeApplicat
     const group = message.Attributes?.MessageGroupId;
     if (this.controller.signal.aborted || (group !== undefined && blockedGroups.has(group))) {
       await this.changeVisibility(queueUrl, message, 0);
+      this.releasedMessages += 1;
       return;
     }
     const disposition = await this.process(target, queueUrl, message);
@@ -161,26 +189,73 @@ export class SqsConsumerRunner implements OnApplicationBootstrap, BeforeApplicat
       if (error instanceof PermanentMessageError) {
         return this.deadLetter(target, queueUrl, message, error.reason, messageId);
       }
-      if (receiveCount >= this.sqsSettings.maxReceiveCount) {
-        return this.deadLetter(target, queueUrl, message, 'max-attempts-exceeded', messageId);
-      }
-      const delay = Math.min(2 ** receiveCount, MAX_VISIBILITY_BACKOFF_SECONDS);
-      this.metrics.retries.inc({ operation: 'sqs-message', reason: 'transient-error' });
-      this.logger.warn(
-        {
-          messageId,
-          receiveCount,
-          retryInSeconds: delay,
-          err: error instanceof Error ? error : undefined,
-        },
-        'Transient failure, message will be redelivered',
-      );
-      await this.changeVisibility(queueUrl, message, delay);
-      return 'retry';
+      return this.retryOrDeadLetter(target, queueUrl, message, messageId, error);
     }
     this.faults.hit('consumer:after-commit-before-ack');
-    await this.delete(queueUrl, message);
+    await this.acknowledge(queueUrl, message, messageId);
     return 'acked';
+  }
+
+  private async retryOrDeadLetter(
+    target: ConsumerTarget,
+    queueUrl: string,
+    message: Message,
+    messageId: string,
+    error: unknown,
+  ): Promise<Disposition> {
+    const failures = await this.countFailure(target, messageId);
+    if (failures !== undefined && failures >= this.sqsSettings.maxAttempts) {
+      return this.deadLetter(target, queueUrl, message, 'max-attempts-exceeded', messageId);
+    }
+    const attempt = failures ?? Number(message.Attributes?.ApproximateReceiveCount ?? '1');
+    const delay = Math.min(2 ** attempt, MAX_VISIBILITY_BACKOFF_SECONDS);
+    this.metrics.retries.inc({ operation: 'sqs-message', reason: 'transient-error' });
+    this.logger.warn(
+      {
+        correlationId: messageId,
+        messageId,
+        failures,
+        retryInSeconds: delay,
+        err: error instanceof Error ? error : undefined,
+      },
+      'Transient failure, message will be redelivered',
+    );
+    await this.changeVisibility(queueUrl, message, delay);
+    return 'retry';
+  }
+
+  private async countFailure(
+    target: ConsumerTarget,
+    messageId: string,
+  ): Promise<number | undefined> {
+    try {
+      return await this.uow.run(() =>
+        this.deliveryFailures.recordFailure(
+          target.handler.consumerName,
+          messageId,
+          this.clock.now(),
+        ),
+      );
+    } catch (error) {
+      this.logger.warn(
+        { messageId, err: error instanceof Error ? error : undefined },
+        'Could not record the delivery failure; this attempt does not count towards the limit',
+      );
+      return undefined;
+    }
+  }
+
+  private async acknowledge(queueUrl: string, message: Message, messageId: string): Promise<void> {
+    try {
+      this.faults.fail('consumer:ack');
+      await this.delete(queueUrl, message);
+    } catch (error) {
+      this.metrics.retries.inc({ operation: 'sqs-ack', reason: 'ack-failed' });
+      this.logger.warn(
+        { correlationId: messageId, messageId, err: error instanceof Error ? error : undefined },
+        'Ack failed after commit; the redelivery will be absorbed by the inbox',
+      );
+    }
   }
 
   private async deadLetter(
