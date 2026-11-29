@@ -26,7 +26,9 @@ docker compose up -d --build
 
 This starts PostgreSQL, MiniStack, a one-shot `migrator`, a one-shot `queues-init` and **three
 application instances** that each run the HTTP API, the SQS consumer, the outbox publisher and the
-pending-reference worker.
+pending-reference worker. MiniStack keeps queues in memory, so it also recreates them itself on
+every start (`docker/ministack/ready.d`); a MiniStack restart does not leave the instances without
+queues.
 
 | Service | Host address |
 |---|---|
@@ -98,8 +100,8 @@ Suites run from the host share the database with the stack: stop the application
 (`docker compose stop app-1 app-2 app-3`), or their workers pick up the outbox rows and pending
 references the tests are waiting for.
 
-Every test that touches the database ends by asserting `wallet.balance == balance rebuilt from
-the ledger` for the wallets it used.
+Every suite that touches the database ends by asserting `wallet.balance == balance rebuilt from
+the ledger` for every wallet its tests used.
 
 ## Quality checks
 
@@ -119,7 +121,8 @@ operationally:
 |---|---|---|
 | `APP_WORKERS` | `consumer,outbox,pending-references` | Background workers run by this instance |
 | `DATABASE_LOCK_TIMEOUT_MS` | `2000` | Max wait for a wallet row lock |
-| `SQS_MAX_RECEIVE_COUNT` | `5` | Deliveries before a message goes to the DLQ |
+| `SQS_MAX_ATTEMPTS` | `5` | Failed processing attempts before the consumer moves a message to the DLQ |
+| `SQS_REDRIVE_MAX_RECEIVE_COUNT` | `50` | Broker `RedrivePolicy`, a safety net for messages that kill the process |
 | `PENDING_REFERENCE_TTL_MS` | `300000` | How long a transaction waits for its reference |
 | `SHUTDOWN_TIMEOUT_MS` | `20000` | Drain budget on `SIGTERM` (below the 30 s compose grace period) |
 

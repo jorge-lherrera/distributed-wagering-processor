@@ -65,8 +65,13 @@ wallet would usually be its own service; here that is a conscious simplification
   model. `version` starts at 1 (including the `OPENING` credit, as in the §9 example) and increases
   by one only when the balance changes.
 - **`WalletLedgerEntry`** — frozen object, `create` checks `balanceBefore ± amount = balanceAfter`,
-  positive amount and non-negative balances. Carries `walletVersion`, which numbers the wallet's
-  entries without gaps.
+  positive amount and non-negative balances. Carries `walletVersion`, the wallet version the entry
+  produced. Entries of a wallet have consecutive versions from the first one on; the first entry is
+  version 1 when the wallet opens with a positive balance (the `OPENING` credit) and version 2 when
+  it opens at `0.00` (version 1 is the empty wallet, which has no entry).
+- **Balance limit** — `NUMERIC(19,2)` stores at most `99999999999999999.99`. `Wallet.canCredit`
+  refuses a credit that would go past it, and the settlement turns that into a
+  `BALANCE_LIMIT_EXCEEDED` rejection instead of letting the database overflow.
 - **`WagerTransaction`** (aggregate root) — explicit state machine:
 
 ```mermaid
@@ -148,16 +153,20 @@ the lock, sees `20.00`, and is rejected with `INSUFFICIENT_FUNDS`; one debit ent
 | Balance never negative | `ck_wallets__balance_non_negative`, ledger balances `CHECK >= 0` |
 | Ledger arithmetic | `ck_wallet_ledger_entries__arithmetic` (`after = before ± amount`), `amount > 0` |
 | One ledger entry per transaction and wallet | `uq_wallet_ledger_entries__transaction_wallet` |
-| Gapless per-wallet ledger sequence | `uq_wallet_ledger_entries__wallet_version` |
+| One ledger entry per wallet version | `uq_wallet_ledger_entries__wallet_version` |
 | Balance and ledger always agree | deferred constraint triggers on `wallets` and `wallet_ledger_entries`: at commit the wallet's balance and version equal its last entry, the chain is continuous, and the entry belongs to a `PROCESSED`, balance-moving transaction with the same amount and currency |
+| A ledger entry is in its wallet's currency | composite foreign key `fk_wallet_ledger_entries__wallet_currency` → `wallets (id, currency)` |
+| Ledger direction matches the transaction kind | `fn_check_ledger_entry`: `BET` → `DEBIT`; `OPENING`, `WIN`, `REFUND` → `CREDIT`; `ROLLBACK` → inverse of its reference |
+| A processed balance-moving transaction has its ledger entry | deferred constraint trigger `trg_wager_transactions__processed_has_entry` |
 | Version moves only with the balance | `trg_wallets__guard_update` |
 | Ledger is append-only | triggers reject `UPDATE`, `DELETE`, `TRUNCATE`; the application role has no `UPDATE`/`DELETE` grant |
 | Transactions and wallets are never deleted | `BEFORE DELETE` / `TRUNCATE` triggers |
-| Idempotency | `uq_wager_transactions__idempotency_key`, `uq_wager_transactions__provider_external` |
+| Idempotency | `uq_wager_transactions__provider_idempotency_key` `(provider_id, idempotency_key)`, `uq_wager_transactions__provider_external` |
 | A reference is reverted once per kind | partial unique index `uq_wager_transactions__single_reversal` |
-| Valid state transitions, immutable business columns | `trg_wager_transactions__guard_update` |
+| Valid state transitions, immutable business columns (including `correlation_id`) | `trg_wager_transactions__guard_update` |
 | `REFUND`/`ROLLBACK` carry a reference; failure code iff `REJECTED`/`FAILED`; terminal ⇔ `processed_at` | `CHECK` constraints |
 | Inbox deduplication | primary key `(consumer_name, message_id)` |
+| One failed-attempt counter per message | primary key of `message_delivery_failures` `(consumer_name, message_id)`, `failures >= 1` |
 
 Two roles: `wagering` owns the schema and runs migrations; `wagering_app` (used by the service) has
 only the grants it needs, at column level for updates (wallet balance/version/updated_at,
@@ -171,6 +180,13 @@ direct SQL and runs the migrations `up → down → up` on a scratch database.
 
 - `Idempotency-Key` is mandatory and is the source of truth. `wager_transactions` itself is the
   idempotency store: no response table, no TTL, no in-memory cache.
+- Keys are **scoped per provider**: unique `(provider_id, idempotency_key)`, looked up the same way.
+  One provider cannot burn or collide with another provider's key. A key is 1–257 characters, so
+  the default `{providerId}:{externalTransactionId}` always fits (identifiers are at most 128), and
+  HTTP and SQS accept exactly the same keys.
+- UUIDs (`walletId`, `playerId`) are normalised to lowercase in the contract, before hashing and
+  before any comparison, so the same operation sent with different letter case is the same
+  operation (PostgreSQL returns UUIDs in lowercase).
 - **`payloadHash`** = SHA-256 (hex) of the canonical JSON of the business fields `providerId`,
   `externalTransactionId`, `playerId`, `walletId`, `roundId`, `gameId`, `kind`, `money`,
   `referenceExternalTransactionId` (omitted when absent). Canonical JSON: object keys sorted
@@ -183,7 +199,9 @@ direct SQL and runs the migrations `up → down → up` on a scratch database.
   anything else → **`409 IDEMPOTENCY_CONFLICT`**. A different key for an already-applied provider
   transaction is a conflict, never a second application.
 - Races the lock cannot see (same key, different wallet) end in a unique violation; the use case
-  retries once in a new transaction, which then returns the replay or the conflict.
+  retries once in a new transaction, which then returns the replay or the conflict. If the second
+  attempt races again the answer is `503` (`idempotency-race`): the provider retries with the same
+  key and gets the replay.
 - A request identical to one still in flight waits on the wallet lock and is answered as a replay.
 
 ## 8. Business rules and interpretations
@@ -196,6 +214,7 @@ direct SQL and runs the migrations `up → down → up` on a scratch database.
 | `REFUND` | credit equal to a `PROCESSED` `BET` |
 | `ROLLBACK` | inverse of a `PROCESSED` `BET`, `WIN` or `REFUND`, same amount |
 | Reversal that would overdraw | `REVERSAL_WOULD_OVERDRAW` (distinct from `INSUFFICIENT_FUNDS`) |
+| Credit past `99999999999999999.99` | `BALANCE_LIMIT_EXCEEDED` |
 
 Interpretations adopted where the challenge is open:
 
@@ -216,15 +235,18 @@ Interpretations adopted where the challenge is open:
   multi-currency; a player may hold one wallet per currency.
 - **`OPENING`:** internal kind created with the wallet when the initial balance is positive, with
   provider `internal`, external id `opening:<walletId>`, round `wallet-opening`, game `wallet`.
-  It emits `WagerTransactionProcessed` and `WalletBalanceChanged`.
-- **Replay of a pending transaction** returns its current state: still `202` while pending, the
-  terminal result (and the balance observed when it was applied) once resolved.
+  It emits `WagerTransactionProcessed` and `WalletBalanceChanged`. The provider id `internal` is
+  reserved: a submission that uses it is an invalid payload (`400`, DLQ on SQS).
+- **Replay of a pending transaction** returns its current state: still `202` while pending, with
+  the balance observed when it arrived (rescheduling never overwrites it); the terminal result, and
+  the balance observed when it was applied, once resolved.
 - **`FAILED`** is reserved for a persisted transaction that cannot complete for a permanent,
   non-business reason. No current flow produces it: infrastructure errors roll the transaction back
   and are retried, and an unresolved reference ends as `REJECTED` at its TTL.
 - **Reconciliation** never modifies data. It reads balance and ledger in one `REPEATABLE READ`
-  snapshot; a divergence is logged at error level, counted in
-  `wagering_reconciliation_divergences_total` and returned with `consistent: false`.
+  snapshot; a divergence is logged at error level with the wallet id and the difference (the only
+  amount that ever reaches the logs), counted in `wagering_reconciliation_divergences_total` and
+  returned with `consistent: false`.
 
 ## 9. HTTP contract
 
@@ -237,8 +259,8 @@ Interpretations adopted where the challenge is open:
 | Replay | status of the original | original body with `idempotentReplay: true` |
 | Invalid payload, missing `Idempotency-Key`, bad cursor | `400` | problem details |
 | Unknown wallet or transaction | `404` | problem details |
-| Idempotency conflict, duplicate wallet | `409` | problem details |
-| Transient infrastructure failure (database down, lock contention) | `503` + `Retry-After` | problem details |
+| Idempotency conflict, duplicate wallet, other unique conflict | `409` | problem details |
+| Transient infrastructure failure (database down, lock contention, repeated idempotency race) | `503` + `Retry-After` | problem details |
 | Unexpected error | `500` | problem details without internals |
 
 Errors use RFC 9457 `application/problem+json` with a stable `code` and the `correlationId`.
@@ -246,18 +268,19 @@ A provider can decide mechanically: `2xx`/`422` are final, `503` is retried with
 `400`/`409` need a corrected request.
 
 **`failureCode` catalogue** (stable, never renamed): `INSUFFICIENT_FUNDS`,
-`REVERSAL_WOULD_OVERDRAW`, `CURRENCY_MISMATCH`, `WALLET_PLAYER_MISMATCH`, `REFERENCE_NOT_FOUND`,
+`REVERSAL_WOULD_OVERDRAW`, `BALANCE_LIMIT_EXCEEDED`, `CURRENCY_MISMATCH`, `WALLET_PLAYER_MISMATCH`, `REFERENCE_NOT_FOUND`,
 `REFERENCE_NOT_PROCESSED`, `REFERENCE_MISMATCH`, `REFERENCE_KIND_NOT_ALLOWED`,
 `REFERENCE_AMOUNT_MISMATCH`, `REFERENCE_ALREADY_REVERSED`, `PROCESSING_FAILED` (reserved for
 `FAILED`).
 
 **API error codes:** `INVALID_PAYLOAD`, `IDEMPOTENCY_KEY_REQUIRED`, `INVALID_CURSOR`,
 `WALLET_NOT_FOUND`, `TRANSACTION_NOT_FOUND`, `IDEMPOTENCY_CONFLICT`, `WALLET_ALREADY_EXISTS`,
-`SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`.
+`CONFLICT`, `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`.
 
 **Ledger cursor:** base64url of `{"v": <walletVersion>}`; pages go newest first with
-`wallet_version < cursor`. Versions are immutable and dense, so pages stay stable while new
-entries arrive. `limit` 1–100, default 50.
+`wallet_version < cursor`. Versions are immutable and consecutive, so pages stay stable while new
+entries arrive. `limit` 1–100, default 50; an empty `cursor` or `limit` (`?cursor=&limit=50`) is
+the same as leaving it out.
 
 ## 10. SQS processing
 
@@ -273,20 +296,33 @@ entries arrive. `limit` 1–100, default 50.
   The inbox deduplicates *messages*; the idempotency key deduplicates *operations* (same operation
   in two messages, or via HTTP and SQS).
 - **Ack after commit:** `DeleteMessage` is called only after the transaction commits. A crash in
-  between causes a redelivery that hits the inbox.
+  between causes a redelivery that hits the inbox. A failed `DeleteMessage` is logged and counted
+  (`wagering_retries_total{operation="sqs-ack"}`) and the message is left to come back, where the
+  inbox absorbs it; it never stops the consumer. Each consumer loop also catches any unexpected
+  error of an iteration, logs it and keeps polling, so a consumer slot cannot die silently while
+  `/health/ready` stays green.
 - **Error classes:**
   business rejection → persisted result, ack;
   permanent (invalid JSON or contract, unknown wallet, idempotency or inbox conflict) → DLQ
   immediately, with a `deadLetterReason` attribute;
-  transient (anything else: database down, lock contention) → `ChangeMessageVisibility` with
-  backoff `min(2^receiveCount, 60)` s; after `SQS_MAX_RECEIVE_COUNT` (5) deliveries → DLQ
-  (`max-attempts-exceeded`). The queue's `RedrivePolicy` (6 receives) is a safety net.
+  transient (anything else: database down, lock contention) → the failure is counted in
+  `message_delivery_failures (consumer_name, message_id)` in its own short transaction, then
+  `ChangeMessageVisibility` with backoff `min(2^failures, 60)` s; after `SQS_MAX_ATTEMPTS` (5)
+  failed attempts → DLQ (`max-attempts-exceeded`).
+- **Attempts are failures, not receives.** `ApproximateReceiveCount` also grows when a message is
+  only released (its group is blocked behind a retrying message, or the instance is shutting down),
+  so counting receives would send messages that were never tried to the DLQ. Only real failed
+  attempts count. If the counter cannot be written (database down) the attempt does not count and
+  the message simply retries: a database outage never drains the queue into the DLQ. The queue's
+  `RedrivePolicy` (`SQS_REDRIVE_MAX_RECEIVE_COUNT`, 50 receives) remains as a safety net for a
+  message that kills the process before it can be counted.
 - **FIFO:** `MessageGroupId = walletId`. When a message is retried, the rest of its group in the
   same batch is released, so order is kept as much as the broker allows. Correctness does not depend
   on it: out-of-order references are handled by the pending-reference flow and the database.
 - **Shutdown (`SIGTERM`):** consumers stop polling, the in-flight message finishes, received but
   unprocessed messages get their visibility reset to 0, then the SQS client and the pool close. The
-  drain budget (20 s) is below the compose grace period (30 s).
+  drain budget (20 s) is below the compose grace period (30 s). The consumer logs when it starts
+  draining and when it stops (`drained`, `releasedMessages`).
 
 ## 11. Transactional outbox
 
@@ -302,7 +338,9 @@ entries arrive. `limit` 1–100, default 50.
   are never discarded.
 - **At least once:** a crash after sending and before marking resends the same rows with the same
   `eventId`. `MessageDeduplicationId = eventId` removes most duplicates in the broker; consumers
-  must deduplicate by `eventId` and can detect gaps with `walletVersion`. Several publishers never
+  must deduplicate by `eventId` and can detect a missing `WalletBalanceChanged` because its
+  `walletVersion` grows by exactly one per event of a wallet (the first one is 1, or 2 for a wallet
+  opened at `0.00`). Several publishers never
   send the same row at the same time (row locks) and never reorder a wallet's events (oldest-first
   claim).
 - Event destination: `wager-events.fifo`, an addition to the queues named in the challenge,
@@ -319,6 +357,9 @@ entries arrive. `limit` 1–100, default 50.
   `UPDATE … FROM (SELECT … FOR UPDATE SKIP LOCKED) RETURNING`, moving `next_attempt_at` 30 s ahead
   as a lease. Each claim is resolved in its own transaction that **locks the wallet first** and
   re-reads the transaction, so it follows the global lock order and cannot race the request path.
+- The events the worker emits when it resolves a transaction keep the `correlationId` of the request
+  that created it (stored, immutable, in `wager_transactions.correlation_id`) with the transaction id
+  as `causationId`, so the final outcome can be traced back to the provider's request.
 - Backoff: 1 s doubling up to 60 s, never past the deadline. **TTL: 5 minutes** from creation, then
   `REJECTED` / `REFERENCE_NOT_FOUND` with `WagerTransactionRejected`. Five minutes covers the
   queue's own retry budget (5 deliveries with backoff up to 60 s) with room to spare, while keeping
@@ -328,11 +369,19 @@ entries arrive. `limit` 1–100, default 50.
 
 - **Logs:** JSON on stdout with pino. HTTP logs carry `correlationId` (from `X-Correlation-Id`,
   or generated and returned in the response header); request and response bodies, `Authorization`
-  and cookies are never logged. Use cases and workers log `transactionId`, `walletId`,
-  `providerId`, `messageId` and failure codes, never amounts or full payloads. The correlation id
-  travels into events as `correlationId`/`causationId` (SQS uses the `messageId`).
-- **Metrics** (`GET /metrics`, Prometheus): `wagering_transactions_total{kind,status,channel}`,
-  `wagering_rejections_total{failure_code}`, `wagering_duplicates_total{layer}`,
+  and cookies are never logged. Every settlement is logged once, after its commit, as
+  `Transaction processed`, `Transaction rejected`, `Transaction waiting for its reference` or
+  `Idempotent replay`, with `transactionId`, `walletId`, `providerId`, `kind`, `status`, `channel`
+  and `failureCode`. Lines written inside an HTTP request take `correlationId` from the request
+  context; SQS and worker lines carry `correlationId` and `messageId` explicitly. Amounts and full
+  payloads are never logged (the reconciliation difference is the one exception, §8). Errors go
+  through a whitelist serializer (`type`, `message`, `stack`, `code`, `sqlState`, `constraint`,
+  `table`, `reason`, `cause`): driver fields such as PostgreSQL's `detail`, which can contain row
+  values, never reach the logs. The correlation id travels into events as
+  `correlationId`/`causationId` (SQS uses the `messageId`), also when the worker settles later.
+- **Metrics** (`GET /metrics`, Prometheus): `wagering_transactions_total{kind,status,channel}`
+  counts each transaction once, at its final status; `wagering_pending_references_total{kind,channel}`
+  counts arrivals parked as `PENDING_REFERENCE`; `wagering_rejections_total{failure_code}`, `wagering_duplicates_total{layer}`,
   `wagering_retries_total{operation,reason}`, `wagering_dlq_messages_total{reason}`,
   `wagering_lock_conflicts_total{sqlstate}`, `wagering_outbox_lag_seconds`,
   `wagering_outbox_pending_messages`, `wagering_outbox_published_total`,
@@ -371,9 +420,13 @@ and reversible migrations (`schema`). Crashes are injected with `FAULT_INJECTION
 `outbox:after-publish-before-mark`), which call `process.exit(137)` at that exact point; the
 injector is a no-op otherwise.
 
-Every database test ends with the invariant `wallet.balance == ledger balance` (and
-`balance >= 0`) for the wallets it touched. Parallelism is real (concurrent HTTP requests and
-processes); waits poll for a condition instead of sleeping for a fixed time.
+Every suite that touches the database ends (`afterAll`) by asserting the invariant
+`wallet.balance == ledger balance` (and `balance >= 0`) for every wallet its tests touched.
+Parallelism is real (concurrent HTTP requests and processes); waits poll for a condition (a row, a
+metric, a log line, a lock waiter in `pg_stat_activity`) instead of sleeping for a fixed time. The
+fault point `consumer:ack` throws instead of exiting, to simulate a failed `DeleteMessage`. Child
+instances listen on a port the operating system hands out, and a launch that still hits a busy port
+is retried on another one, so a reserved port range on the host cannot fail a run.
 
 ## 16. Trade-offs and limitations
 
@@ -384,8 +437,15 @@ processes); waits poll for a condition instead of sleeping for a fixed time.
   round trip.
 - **MiniStack is an emulator.** FIFO deduplication, group locking, visibility changes and receive
   counts were verified against it; behaviour of real SQS under load was not.
-- **The inbox grows without bound;** production would add a retention job (rows older than the
-  broker's retention period can be removed safely).
+- **The inbox and `message_delivery_failures` grow without bound;** production would add a
+  retention job (rows older than the broker's retention period can be removed safely).
+- **A poison outbox event blocks its wallet's later events.** Events are never discarded and a
+  wallet's events are published in order, so an event the broker keeps refusing holds back the
+  ones behind it; only `wagering_outbox_lag_seconds` shows it. Production would park it after a
+  number of attempts and alert.
+- **MiniStack keeps queues in memory.** A `ready.d` hook (`docker/ministack/ready.d`) recreates the
+  three queues every time MiniStack starts, and its health check waits for that hook, so a MiniStack
+  restart does not leave the instances without queues.
 - **`REFUND` + `ROLLBACK` on the same `BET`** is prevented by the application under the wallet
   lock; the schema only enforces the same-kind rule.
 - **Single currency exercised.** Flows run in `BRL`; multi-currency is modelled and the mismatch
