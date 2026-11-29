@@ -17,6 +17,11 @@ import { SettlementRecorder } from '../settlement-recorder';
 
 export type PendingResolution = WagerTransactionStatus | 'skipped';
 
+interface Settled {
+  transaction: WagerTransaction;
+  status: WagerTransactionStatus;
+}
+
 export interface ResolvePendingReferencesOptions {
   batchSize: number;
   leaseMs: number;
@@ -37,7 +42,7 @@ export class ResolvePendingReferencesUseCase {
     private readonly clock: Clock,
     private readonly options: ResolvePendingReferencesOptions,
   ) {
-    this.recorder = new SettlementRecorder({ wallets, ledger, outbox, telemetry });
+    this.recorder = new SettlementRecorder({ wallets, ledger, outbox });
   }
 
   async claim(): Promise<PendingReferenceClaim[]> {
@@ -53,13 +58,15 @@ export class ResolvePendingReferencesUseCase {
 
   async resolve(claim: PendingReferenceClaim): Promise<PendingResolution> {
     const startedAt = performance.now();
-    return this.uow.run(() => this.settle(claim, startedAt));
+    const settled = await this.uow.run(() => this.settle(claim));
+    if (settled === undefined) {
+      return 'skipped';
+    }
+    this.report(settled, startedAt);
+    return settled.status;
   }
 
-  private async settle(
-    claim: PendingReferenceClaim,
-    startedAt: number,
-  ): Promise<PendingResolution> {
+  private async settle(claim: PendingReferenceClaim): Promise<Settled | undefined> {
     const now = this.clock.now();
     const wallet = await this.wallets.lockById(claim.walletId);
     const transaction = await this.transactions.findById(claim.transactionId);
@@ -69,7 +76,7 @@ export class ResolvePendingReferencesUseCase {
       transaction.status !== WagerTransactionStatus.PendingReference ||
       transaction.referenceExternalTransactionId === undefined
     ) {
-      return 'skipped';
+      return undefined;
     }
     const { reference, referenceReversals } = await lookUpReference(this.transactions, transaction);
     const previousVersion = wallet.version;
@@ -90,29 +97,30 @@ export class ResolvePendingReferencesUseCase {
       previousVersion,
       outcome,
       context: eventContextFactory(this.ids, {
-        correlationId: this.ids.next(),
+        correlationId: transaction.correlationId ?? this.ids.next(),
         causationId: transaction.id,
         occurredAt: now,
       }),
       announcePending: false,
     });
-    this.recordLatency(transaction, outcome.status, startedAt);
-    return outcome.status;
+    return { transaction, status: outcome.status };
   }
 
-  private recordLatency(
-    transaction: WagerTransaction,
-    status: WagerTransactionStatus,
-    startedAt: number,
-  ): void {
+  private report({ transaction, status }: Settled, startedAt: number): void {
     if (status === WagerTransactionStatus.PendingReference) {
       return;
     }
-    this.telemetry.transactionSettled(
-      transaction.kind,
+    this.telemetry.transactionSettled({
+      transactionId: transaction.id,
+      walletId: transaction.walletId,
+      providerId: transaction.providerId,
+      kind: transaction.kind,
       status,
-      'worker',
-      (performance.now() - startedAt) / 1000,
-    );
+      failureCode: transaction.failureCode,
+      channel: 'worker',
+      correlationId: transaction.correlationId,
+      messageId: undefined,
+      durationSeconds: (performance.now() - startedAt) / 1000,
+    });
   }
 }

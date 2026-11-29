@@ -35,6 +35,7 @@ function props(
     money: brl('10.00'),
     referenceExternalTransactionId: undefined,
     createdAt: at,
+    correlationId: 'corr-1',
     ...overrides,
   };
 }
@@ -126,6 +127,16 @@ describe('WagerTransaction', () => {
     expect(() =>
       WagerTransaction.create(props(WagerTransactionKind.Loss)).ledgerDirectionFor(),
     ).toThrow(DomainValidationError);
+  });
+
+  test('the internal provider id is reserved for OPENING transactions', () => {
+    expect(() =>
+      WagerTransaction.create(props(WagerTransactionKind.Bet, { providerId: 'internal' })),
+    ).toThrow(DomainValidationError);
+  });
+
+  test('keeps the correlation id of the request that created it', () => {
+    expect(WagerTransaction.create(props(WagerTransactionKind.Bet)).correlationId).toBe('corr-1');
   });
 
   test('matchesPayload compares the stored hash', () => {

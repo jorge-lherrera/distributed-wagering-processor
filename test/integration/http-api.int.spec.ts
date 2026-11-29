@@ -271,6 +271,54 @@ describe('POST /wagering/transactions', () => {
     );
     expect(unknownWallet.status).toBe(404);
     expect(unknownWallet.body['code']).toBe('WALLET_NOT_FOUND');
+    const reservedProvider = await submit(
+      app.baseUrl,
+      wager(w, 'BET', '1.00', { providerId: 'internal' }),
+    );
+    expect(reservedProvider.status).toBe(400);
+  });
+
+  test('uppercase UUIDs are the same wallet and player: processed, and a replay in another case is a replay', async () => {
+    const w = await wallet('100.00');
+    const body = wager(w, 'BET', '10.00');
+    const upper = await submit(app.baseUrl, {
+      ...body,
+      walletId: w.walletId.toUpperCase(),
+      playerId: w.playerId.toUpperCase(),
+    });
+    expect(upper.status).toBe(201);
+    expect(upper.body).toMatchObject({ status: 'PROCESSED', balance: brl('90.00') });
+    const lower = await submit(app.baseUrl, body);
+    expect(lower.status).toBe(201);
+    expect(lower.body['idempotentReplay']).toBe(true);
+    expect(await countLedgerEntries(sql, w.walletId, 'DEBIT')).toBe(1);
+  });
+
+  test('idempotency keys are scoped per provider and the longest default key is accepted', async () => {
+    const w = await wallet('100.00');
+    const sharedKey = `shared-${newId()}`;
+    const first = await submit(app.baseUrl, wager(w, 'BET', '1.00'), sharedKey);
+    const otherProvider = await submit(
+      app.baseUrl,
+      wager(w, 'BET', '1.00', { providerId: 'provider-b' }),
+      sharedKey,
+    );
+    expect(first.status).toBe(201);
+    expect(otherProvider.status).toBe(201);
+    expect(otherProvider.body['transactionId']).not.toBe(first.body['transactionId']);
+    const longest = wager(w, 'BET', '1.00', {
+      providerId: 'p'.repeat(128),
+      externalTransactionId: `x-${newId()}`.padEnd(128, 'x'),
+    });
+    expect((await submit(app.baseUrl, longest)).status).toBe(201);
+  });
+
+  test('a credit beyond the storable range is a 422 BALANCE_LIMIT_EXCEEDED, not a 500', async () => {
+    const w = await wallet('99999999999999999.00');
+    const win = await submit(app.baseUrl, wager(w, 'WIN', '1.00'));
+    expect(win.status).toBe(422);
+    expect(win.body).toMatchObject({ status: 'REJECTED', failureCode: 'BALANCE_LIMIT_EXCEEDED' });
+    expect(await walletBalance(sql, w.walletId)).toBe('99999999999999999.00');
   });
 });
 
@@ -294,6 +342,13 @@ describe('queries and reconciliation', () => {
     expect(second.body.entries.map((entry) => entry.walletVersion)).toEqual([3, 2]);
     const bad = await request(app.baseUrl, 'GET', `/wallets/${w.walletId}/ledger?cursor=nope`);
     expect(bad.status).toBe(400);
+    const emptyCursor = await request<{ entries: unknown[] }>(
+      app.baseUrl,
+      'GET',
+      `/wallets/${w.walletId}/ledger?cursor=&limit=50`,
+    );
+    expect(emptyCursor.status).toBe(200);
+    expect(emptyCursor.body.entries).toHaveLength(5);
   });
 
   test('transaction lookups by id and by provider id', async () => {

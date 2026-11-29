@@ -7,8 +7,15 @@ export class MetricsRegistry {
 
   readonly transactions = new Counter({
     name: 'wagering_transactions_total',
-    help: 'Wager transactions settled, by kind, final status and entry channel',
+    help: 'Wager transactions that reached a final status, by kind, status and settling channel',
     labelNames: ['kind', 'status', 'channel'] as const,
+    registers: [this.registry],
+  });
+
+  readonly pendingReferences = new Counter({
+    name: 'wagering_pending_references_total',
+    help: 'Wager transactions parked as PENDING_REFERENCE on arrival, by kind and channel',
+    labelNames: ['kind', 'channel'] as const,
     registers: [this.registry],
   });
 

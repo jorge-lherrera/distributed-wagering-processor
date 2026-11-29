@@ -1,6 +1,7 @@
 import {
   ConflictError,
   NotFoundError,
+  TransientInfrastructureError,
   UniqueConstraintViolationError,
 } from '../../../../shared/application/errors';
 import type {
@@ -57,7 +58,7 @@ export type ProcessWagerTransactionOutcome =
   | { type: 'duplicate-message' };
 
 const IDEMPOTENCY_RACE_CONSTRAINTS: ReadonlySet<string> = new Set([
-  'uq_wager_transactions__idempotency_key',
+  'uq_wager_transactions__provider_idempotency_key',
   'uq_wager_transactions__provider_external',
   'uq_wager_transactions__single_reversal',
 ]);
@@ -100,14 +101,14 @@ export class ProcessWagerTransactionUseCase {
     private readonly ids: IdGenerator,
     private readonly clock: Clock,
   ) {
-    this.recorder = new SettlementRecorder({ wallets, ledger, outbox, telemetry });
+    this.recorder = new SettlementRecorder({ wallets, ledger, outbox });
   }
 
   async execute(command: ProcessWagerTransactionCommand): Promise<ProcessWagerTransactionOutcome> {
     const payloadHash = computePayloadHash(wagerBusinessFields(command));
     const startedAt = performance.now();
     const outcome = await this.processRetryingIdempotencyRace(command, payloadHash);
-    this.recordLatency(command, outcome, startedAt);
+    this.report(command, outcome, startedAt);
     return outcome;
   }
 
@@ -121,24 +122,49 @@ export class ProcessWagerTransactionUseCase {
       if (!isIdempotencyRace(error)) {
         throw error;
       }
-      return this.uow.run(() => this.process(command, payloadHash));
+    }
+    try {
+      return await this.uow.run(() => this.process(command, payloadHash));
+    } catch (error) {
+      if (!isIdempotencyRace(error)) {
+        throw error;
+      }
+      throw new TransientInfrastructureError(
+        'The same transaction is being submitted concurrently; retry with the same Idempotency-Key',
+        'idempotency-race',
+        { cause: error },
+      );
     }
   }
 
-  private recordLatency(
+  private report(
     command: ProcessWagerTransactionCommand,
     outcome: ProcessWagerTransactionOutcome,
     startedAt: number,
   ): void {
-    if (outcome.type !== 'result' || outcome.result.idempotentReplay) {
+    if (outcome.type !== 'result') {
       return;
     }
-    this.telemetry.transactionSettled(
-      command.kind,
-      outcome.result.status,
-      command.channel,
-      (performance.now() - startedAt) / 1000,
-    );
+    const { result } = outcome;
+    const trace = {
+      transactionId: result.transactionId,
+      walletId: command.walletId,
+      providerId: command.providerId,
+      status: result.status,
+      channel: command.channel,
+      correlationId: command.correlationId,
+      messageId: command.inbox?.messageId,
+    };
+    if (result.idempotentReplay) {
+      this.telemetry.idempotentReplay(trace);
+      return;
+    }
+    this.telemetry.transactionSettled({
+      ...trace,
+      kind: command.kind,
+      failureCode: result.failureCode,
+      durationSeconds: (performance.now() - startedAt) / 1000,
+    });
   }
 
   private async process(
@@ -157,7 +183,7 @@ export class ProcessWagerTransactionUseCase {
     }
 
     const existing =
-      (await this.transactions.findByIdempotencyKey(command.idempotencyKey)) ??
+      (await this.transactions.findByIdempotencyKey(command.providerId, command.idempotencyKey)) ??
       (await this.transactions.findByExternalId(command.providerId, command.externalTransactionId));
     if (existing !== undefined) {
       return this.replayExisting(existing, command, payloadHash);
@@ -177,6 +203,7 @@ export class ProcessWagerTransactionUseCase {
       money: command.money,
       referenceExternalTransactionId: command.referenceExternalTransactionId,
       createdAt: now,
+      correlationId: command.correlationId,
     });
     const { reference, referenceReversals } = await lookUpReference(this.transactions, transaction);
     const previousVersion = wallet.version;
@@ -236,7 +263,6 @@ export class ProcessWagerTransactionUseCase {
         'The idempotency key or provider transaction was already used with a different payload',
       );
     }
-    this.telemetry.duplicateDetected('idempotency');
     return { type: 'result', result: toTransactionResult(existing, true) };
   }
 }

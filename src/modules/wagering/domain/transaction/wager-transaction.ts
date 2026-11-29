@@ -34,6 +34,7 @@ export interface WagerTransactionState {
   money: Money;
   referenceExternalTransactionId: string | undefined;
   createdAt: Date;
+  correlationId: string | undefined;
   status: WagerTransactionStatus;
   referenceTransactionId: string | undefined;
   failureCode: FailureCode | undefined;
@@ -57,6 +58,7 @@ export interface CreateWagerTransactionProps {
   money: Money;
   referenceExternalTransactionId: string | undefined;
   createdAt: Date;
+  correlationId: string;
 }
 
 export interface OpeningTransactionProps {
@@ -66,6 +68,7 @@ export interface OpeningTransactionProps {
   money: Money;
   payloadHash: string;
   at: Date;
+  correlationId: string;
 }
 
 export const INTERNAL_PROVIDER_ID = 'internal';
@@ -114,6 +117,9 @@ function assertProviderKind(props: CreateWagerTransactionProps): void {
   if ((props.kind as WagerTransactionKind) === WagerTransactionKind.Opening) {
     throw new DomainValidationError('OPENING transactions are internal');
   }
+  if (props.providerId === INTERNAL_PROVIDER_ID) {
+    throw new DomainValidationError(`Provider id "${INTERNAL_PROVIDER_ID}" is reserved`);
+  }
 }
 
 function assertReference(props: CreateWagerTransactionProps): void {
@@ -150,6 +156,7 @@ export class WagerTransaction {
     public readonly money: Money,
     public readonly referenceExternalTransactionId: string | undefined,
     public readonly createdAt: Date,
+    public readonly correlationId: string | undefined,
     private _status: WagerTransactionStatus,
     private _referenceTransactionId: string | undefined,
     private _failureCode: FailureCode | undefined,
@@ -177,6 +184,7 @@ export class WagerTransaction {
       props.money,
       props.referenceExternalTransactionId,
       props.createdAt,
+      props.correlationId,
       WagerTransactionStatus.Pending,
       undefined,
       undefined,
@@ -203,6 +211,7 @@ export class WagerTransaction {
       props.money,
       undefined,
       props.at,
+      props.correlationId,
       WagerTransactionStatus.Pending,
       undefined,
       undefined,
@@ -228,6 +237,7 @@ export class WagerTransaction {
       state.money,
       state.referenceExternalTransactionId,
       state.createdAt,
+      state.correlationId,
       state.status,
       state.referenceTransactionId,
       state.failureCode,
@@ -281,10 +291,11 @@ export class WagerTransaction {
   markPendingReference(nextAttemptAt: Date, observedBalance: Money | undefined): void {
     const wasPending = this._status === WagerTransactionStatus.PendingReference;
     this.transitionTo(WagerTransactionStatus.PendingReference);
+    this._nextAttemptAt = nextAttemptAt;
     if (wasPending) {
       this._attempts += 1;
+      return;
     }
-    this._nextAttemptAt = nextAttemptAt;
     this._observedBalance = observedBalance;
   }
 

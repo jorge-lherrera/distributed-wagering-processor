@@ -11,6 +11,7 @@ import {
   ResolvePendingReferencesUseCase,
 } from '../../application/commands/resolve-pending-references.use-case';
 import type { PendingReferenceClaim } from '../../application/ports/wagering.ports';
+import { WagerTransactionStatus } from '../../domain/transaction/wager-transaction-kind';
 
 const ERROR_DELAY_MS = 1_000;
 
@@ -68,12 +69,12 @@ export class PendingReferenceWorker implements OnApplicationBootstrap, BeforeApp
   }
 
   private logResolution(claim: PendingReferenceClaim, resolution: PendingResolution): void {
-    if (resolution === 'skipped') {
+    if (resolution !== WagerTransactionStatus.PendingReference) {
       return;
     }
-    this.logger.log(
-      { transactionId: claim.transactionId, walletId: claim.walletId, resolution },
-      'Pending reference re-evaluated',
+    this.logger.debug(
+      { transactionId: claim.transactionId, walletId: claim.walletId },
+      'Reference still missing; transaction rescheduled',
     );
   }
 }

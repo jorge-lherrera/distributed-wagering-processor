@@ -9,6 +9,7 @@ import {
   toOptionalDate,
 } from '../../../../shared/infrastructure/database/sql-values';
 import {
+  DeliveryFailureRepository,
   type InboxReceipt,
   type InboxRegistration,
   InboxRepository,
@@ -117,6 +118,26 @@ export class MikroOrmInboxRepository extends InboxRepository {
       processedAt: toOptionalDate(existing.processedAt),
     });
     return stored.matchesPayload(receipt.payloadHash) ? 'duplicate' : 'payload-conflict';
+  }
+}
+
+@Injectable()
+export class MikroOrmDeliveryFailureRepository extends DeliveryFailureRepository {
+  constructor(private readonly em: EntityManager) {
+    super();
+  }
+
+  async recordFailure(consumerName: string, messageId: string, at: Date): Promise<number> {
+    const [row] = await this.em.execute<{ failures: number | string }[]>(
+      `INSERT INTO message_delivery_failures (consumer_name, message_id, failures, last_failure_at)
+       VALUES (?, ?, 1, ?)
+       ON CONFLICT (consumer_name, message_id)
+       DO UPDATE SET failures = message_delivery_failures.failures + 1,
+                     last_failure_at = EXCLUDED.last_failure_at
+       RETURNING failures`,
+      [consumerName, messageId, at],
+    );
+    return toNumber(row?.failures ?? 1);
   }
 }
 

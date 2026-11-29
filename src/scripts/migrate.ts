@@ -3,10 +3,12 @@ import { Migrator } from '@mikro-orm/migrations';
 import { PostgreSqlDriver } from '@mikro-orm/postgresql';
 import { Migration20261127200000_create_wagering_schema } from '../migrations/Migration20261127200000_create_wagering_schema';
 import { Migration20261127200100_grant_application_role } from '../migrations/Migration20261127200100_grant_application_role';
+import { Migration20261128100000_harden_wagering_schema } from '../migrations/Migration20261128100000_harden_wagering_schema';
 
 const MIGRATIONS = [
   Migration20261127200000_create_wagering_schema,
   Migration20261127200100_grant_application_role,
+  Migration20261128100000_harden_wagering_schema,
 ];
 
 const COMMANDS = ['up', 'down', 'pending'] as const;

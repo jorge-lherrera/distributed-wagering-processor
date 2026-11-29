@@ -4,18 +4,13 @@ import type { SettlementOutcome } from '../domain/transaction-settlement';
 import type { WagerTransaction } from '../domain/transaction/wager-transaction';
 import { WagerTransactionStatus } from '../domain/transaction/wager-transaction-kind';
 import type { Wallet } from '../domain/wallet/wallet';
-import type {
-  WageringTelemetry,
-  WalletLedgerRepository,
-  WalletRepository,
-} from './ports/wagering.ports';
+import type { WalletLedgerRepository, WalletRepository } from './ports/wagering.ports';
 import { settlementEvents } from './settlement-events';
 
 export interface SettlementRecorderPorts {
   wallets: WalletRepository;
   ledger: WalletLedgerRepository;
   outbox: EventOutbox;
-  telemetry: WageringTelemetry;
 }
 
 export interface SettledTransaction {
@@ -42,9 +37,6 @@ export class SettlementRecorder {
     );
     if (wallet.version !== settled.previousVersion) {
       await this.ports.wallets.update(wallet, settled.previousVersion);
-    }
-    if (outcome.status === WagerTransactionStatus.Rejected) {
-      this.ports.telemetry.transactionRejected(transaction.id, wallet.id, outcome.failureCode);
     }
   }
 }

@@ -111,3 +111,14 @@ describe('WalletLedgerEntry', () => {
     ).toThrow(InvariantViolationError);
   });
 });
+
+describe('Wallet balance limit', () => {
+  test('a credit beyond the storable range is refused before touching the balance', () => {
+    const { wallet } = open('99999999999999999.00');
+    expect(wallet.canCredit(brl('0.99'))).toBe(true);
+    expect(wallet.canCredit(brl('1.00'))).toBe(false);
+    expect(() => wallet.credit(brl('1.00'), movement())).toThrow(InvariantViolationError);
+    expect(wallet.balance.amount).toBe('99999999999999999.00');
+    expect(wallet.version).toBe(1);
+  });
+});

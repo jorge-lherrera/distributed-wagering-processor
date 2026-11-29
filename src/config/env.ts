@@ -26,7 +26,7 @@ const envSchema = z.object({
   SQS_COMMANDS_QUEUE: z.string().min(1).default('wager-transactions.fifo'),
   SQS_COMMANDS_DLQ: z.string().min(1).default('wager-transactions-dlq.fifo'),
   SQS_EVENTS_QUEUE: z.string().min(1).default('wager-events.fifo'),
-  SQS_MAX_RECEIVE_COUNT: positiveInt(5),
+  SQS_MAX_ATTEMPTS: positiveInt(5),
   SQS_VISIBILITY_TIMEOUT_SECONDS: positiveInt(30),
   SQS_WAIT_TIME_SECONDS: z.coerce.number().int().min(0).max(20).default(5),
   SQS_CONSUMER_CONCURRENCY: positiveInt(2),

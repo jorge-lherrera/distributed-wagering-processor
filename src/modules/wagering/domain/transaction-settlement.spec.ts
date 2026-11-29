@@ -47,6 +47,7 @@ function transaction(
     money: brl(amount),
     referenceExternalTransactionId: undefined,
     createdAt: now,
+    correlationId: 'corr-1',
     ...overrides,
   });
 }
@@ -240,6 +241,35 @@ describe('settleTransaction', () => {
       failureCode: FailureCode.WalletPlayerMismatch,
     });
     expect(stranger.observedBalance).toBeUndefined();
+  });
+});
+
+describe('settleTransaction — balance limit and pending replays', () => {
+  test('a credit beyond the storable range is a BALANCE_LIMIT_EXCEEDED rejection, not a crash', () => {
+    const target = wallet('99999999999999999.00');
+    const win = transaction(WagerTransactionKind.Win, '1.00');
+    expect(settle(win, target)).toEqual({
+      status: WagerTransactionStatus.Rejected,
+      failureCode: FailureCode.BalanceLimitExceeded,
+    });
+    expect(target.balance.amount).toBe('99999999999999999.00');
+    expect(target.version).toBe(1);
+    const fits = transaction(WagerTransactionKind.Win, '0.99');
+    expect(settle(fits, target).status).toBe(WagerTransactionStatus.Processed);
+    expect(target.balance.amount).toBe('99999999999999999.99');
+  });
+
+  test('a transaction kept waiting for its reference keeps the balance observed on arrival', () => {
+    const target = wallet('100.00');
+    const rollback = transaction(WagerTransactionKind.Rollback, '10.00', {
+      referenceExternalTransactionId: 'missing-bet',
+    });
+    expect(settle(rollback, target).status).toBe(WagerTransactionStatus.PendingReference);
+    expect(rollback.observedBalance?.amount).toBe('100.00');
+    processed(WagerTransactionKind.Win, '40.00', target);
+    expect(settle(rollback, target).status).toBe(WagerTransactionStatus.PendingReference);
+    expect(rollback.attempts).toBe(1);
+    expect(rollback.observedBalance?.amount).toBe('100.00');
   });
 });
 

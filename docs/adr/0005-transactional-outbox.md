@@ -17,7 +17,8 @@ at the same time.
   (`MessageGroupId = walletId`, `MessageDeduplicationId = eventId`), and marks them published or
   schedules a retry with exponential backoff in the same short transaction.
 - Delivery is at least once; consumers deduplicate by `eventId` and use `walletVersion` to detect
-  gaps.
+  gaps: it grows by exactly one per `WalletBalanceChanged` of a wallet, starting at 1 (or 2 for a
+  wallet opened at `0.00`).
 
 ## Considered options
 

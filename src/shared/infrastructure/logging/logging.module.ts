@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type DynamicModule, Module } from '@nestjs/common';
 import { LoggerModule } from 'nestjs-pino';
 import type { Env } from '../../../config/env';
+import { serializeLoggedError } from './error-serializer';
 
 const CORRELATION_HEADER = 'x-correlation-id';
 const MAX_CORRELATION_ID_LENGTH = 128;
@@ -35,6 +36,7 @@ export class LoggingModule {
             }),
             autoLogging: { ignore: (req) => UNLOGGED_PATHS.has(req.url ?? '') },
             serializers: {
+              err: serializeLoggedError,
               req: (req: { method?: string; url?: string }) => ({
                 method: req.method,
                 url: req.url,

@@ -41,7 +41,7 @@ export async function createTestQueues(sqs: SQSClient, label: string): Promise<T
   const commandsUrl = await create(sqs, names.commands, {
     ...FIFO,
     VisibilityTimeout: '30',
-    RedrivePolicy: JSON.stringify({ deadLetterTargetArn: dlqArn, maxReceiveCount: 6 }),
+    RedrivePolicy: JSON.stringify({ deadLetterTargetArn: dlqArn, maxReceiveCount: 20 }),
   });
   const eventsUrl = await create(sqs, names.events, FIFO);
   return { ...names, urls: { commands: commandsUrl, dlq: dlqUrl, events: eventsUrl } };

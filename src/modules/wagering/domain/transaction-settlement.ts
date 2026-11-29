@@ -187,6 +187,9 @@ function decideMovement(
       transaction.isReversal() ? FailureCode.ReversalWouldOverdraw : FailureCode.InsufficientFunds,
     );
   }
+  if (direction === LedgerDirection.Credit && !wallet.canCredit(transaction.money)) {
+    return reject(FailureCode.BalanceLimitExceeded);
+  }
   return { type: 'apply', direction };
 }
 

@@ -32,6 +32,12 @@ async function wallet(amount: string): Promise<{ walletId: string; playerId: str
   return created;
 }
 
+async function deliveryFailures(messageId: string): Promise<number> {
+  const [row] = (await sql`SELECT failures FROM message_delivery_failures
+                           WHERE message_id = ${messageId}`) as { failures: number }[];
+  return row?.failures ?? 0;
+}
+
 async function processedCount(walletId: string, kind = 'BET'): Promise<number> {
   const rows = await transactionsOf(sql, walletId);
   return rows.filter((row) => row.kind === kind && row.status !== 'PENDING').length;
@@ -47,7 +53,7 @@ beforeAll(async () => {
     queues,
     workers: ['consumer'],
     env: {
-      SQS_MAX_RECEIVE_COUNT: '3',
+      SQS_MAX_ATTEMPTS: '3',
       SQS_VISIBILITY_TIMEOUT_SECONDS: '5',
       DATABASE_LOCK_TIMEOUT_MS: '300',
     },
@@ -96,13 +102,18 @@ describe('SQS consumer', () => {
   test('two messages for the same operation (different messageId) apply it once', async () => {
     const w = await wallet('100.00');
     const body = wager(w, 'BET', '10.00');
+    const replaysBefore = await metricValue(
+      consumer.baseUrl,
+      'wagering_duplicates_total',
+      'layer="idempotency"',
+    );
     await sendCommand(sqs, queues.urls.commands, wagerMessage(body), w.walletId);
     await sendCommand(sqs, queues.urls.commands, wagerMessage(body), w.walletId);
     await eventually(
-      () => processedCount(w.walletId),
-      (count) => count === 1,
+      () => metricValue(consumer.baseUrl, 'wagering_duplicates_total', 'layer="idempotency"'),
+      (value) => value >= replaysBefore + 1,
     );
-    await Bun.sleep(1_500);
+    expect(await processedCount(w.walletId)).toBe(1);
     expect(await walletBalance(sql, w.walletId)).toBe('90.00');
   });
 
@@ -221,4 +232,86 @@ describe('SQS consumer', () => {
     const status = await request(api.baseUrl, 'GET', `/wallets/${w.walletId}`);
     expect(status.body['version']).toBe(1);
   }, 90_000);
+
+  test('messages released behind a retrying one in the same group do not spend their attempts', async () => {
+    const first = await wallet('100.00');
+    const second = await wallet('100.00');
+    const group = `group-${newId()}`;
+    const behind = wagerMessage(wager(second, 'BET', '10.00'));
+    const blocker = await sql.reserve();
+    await blocker`BEGIN`;
+    await blocker`SELECT id FROM wallets WHERE id = ${first.walletId} FOR UPDATE`;
+    await blocker`SELECT id FROM wallets WHERE id = ${second.walletId} FOR UPDATE`;
+    try {
+      await sendCommand(
+        sqs,
+        queues.urls.commands,
+        wagerMessage(wager(first, 'BET', '10.00')),
+        group,
+      );
+      await sendCommand(sqs, queues.urls.commands, behind, group);
+      const dead = await drainQueue(sqs, queues.urls.dlq, {
+        until: (messages) => messages.some((message) => message.Body?.includes(first.walletId)),
+        timeoutMs: 60_000,
+      });
+      expect(dead.some((message) => message.Body?.includes(second.walletId))).toBe(false);
+      await eventually(
+        () => deliveryFailures(behind.messageId),
+        (failures) => failures >= 1,
+        30_000,
+      );
+    } finally {
+      await blocker`ROLLBACK`;
+      await blocker.release();
+    }
+    await eventually(
+      () => walletBalance(sql, second.walletId),
+      (balance) => balance === '90.00',
+      30_000,
+    );
+    expect(await walletBalance(sql, first.walletId)).toBe('100.00');
+    const dlq = await drainQueue(sqs, queues.urls.dlq, { idleRounds: 1 });
+    expect(dlq.some((message) => message.Body?.includes(second.walletId))).toBe(false);
+  }, 120_000);
+
+  test('an ack that fails after commit neither stops the consumer nor duplicates the effect', async () => {
+    const ackQueues = await createTestQueues(sqs, 'ack-fault');
+    const faulty = await AppInstance.start({
+      name: 'sqs-ack-fault',
+      queues: ackQueues,
+      workers: ['consumer'],
+      env: {
+        FAULT_INJECTION: 'true',
+        FAULT_POINTS: 'consumer:ack',
+        SQS_VISIBILITY_TIMEOUT_SECONDS: '2',
+      },
+    });
+    try {
+      const w = await wallet('100.00');
+      await sendCommand(
+        sqs,
+        ackQueues.urls.commands,
+        wagerMessage(wager(w, 'BET', '25.00')),
+        w.walletId,
+      );
+      await eventually(
+        () => metricValue(faulty.baseUrl, 'wagering_duplicates_total', 'layer="inbox"'),
+        (value) => value >= 1,
+        30_000,
+      );
+      expect(faulty.exitCode).toBeNull();
+      expect((await request(faulty.baseUrl, 'GET', '/health/ready')).status).toBe(200);
+      expect(
+        await metricValue(
+          faulty.baseUrl,
+          'wagering_retries_total',
+          'operation="sqs-ack",reason="ack-failed"',
+        ),
+      ).toBeGreaterThanOrEqual(2);
+      expect(await walletBalance(sql, w.walletId)).toBe('75.00');
+      expect(await countLedgerEntries(sql, w.walletId, 'DEBIT')).toBe(1);
+    } finally {
+      await faulty.kill();
+    }
+  }, 60_000);
 });

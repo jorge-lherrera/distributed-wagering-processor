@@ -6,6 +6,7 @@ Decimal.strict = true;
 
 const SCALE = 2;
 const ZERO = new Decimal('0');
+const MAX_ABSOLUTE = new Decimal('99999999999999999.99');
 const AMOUNT_PATTERN = /^(?:0|[1-9]\d{0,16})\.\d{2}$/;
 const CURRENCY_PATTERN = /^[A-Z]{3}$/;
 
@@ -67,6 +68,10 @@ export class Money {
 
   isNegative(): boolean {
     return this.value.lt(ZERO);
+  }
+
+  isWithinRange(): boolean {
+    return this.value.abs().lte(MAX_ABSOLUTE);
   }
 
   isLessThan(other: Money): boolean {

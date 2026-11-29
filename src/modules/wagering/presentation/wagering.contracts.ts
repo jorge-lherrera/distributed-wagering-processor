@@ -1,12 +1,22 @@
 import { z } from 'zod';
+import { INTERNAL_PROVIDER_ID } from '../domain/transaction/wager-transaction';
 import {
   PROVIDER_WAGER_TRANSACTION_KINDS,
   WagerTransactionKind,
 } from '../domain/transaction/wager-transaction-kind';
 
 const IDENTIFIER_MAX = 128;
+export const IDEMPOTENCY_KEY_MAX = IDENTIFIER_MAX * 2 + 1;
 
 export const identifierSchema = z.string().trim().min(1).max(IDENTIFIER_MAX);
+
+export const providerIdSchema = identifierSchema.refine((value) => value !== INTERNAL_PROVIDER_ID, {
+  message: `"${INTERNAL_PROVIDER_ID}" is a reserved provider id`,
+});
+
+export const idempotencyKeySchema = z.string().trim().min(1).max(IDEMPOTENCY_KEY_MAX);
+
+export const uuidSchema = z.uuid().transform((value) => value.toLowerCase());
 
 export const moneySchema = z.strictObject({
   amount: z.string(),
@@ -14,10 +24,10 @@ export const moneySchema = z.strictObject({
 });
 
 export const wagerTransactionFieldsSchema = z.strictObject({
-  providerId: identifierSchema,
+  providerId: providerIdSchema,
   externalTransactionId: identifierSchema,
-  playerId: z.uuid(),
-  walletId: z.uuid(),
+  playerId: uuidSchema,
+  walletId: uuidSchema,
   roundId: identifierSchema,
   gameId: identifierSchema,
   kind: z.enum(PROVIDER_WAGER_TRANSACTION_KINDS),

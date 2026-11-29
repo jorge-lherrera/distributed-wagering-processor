@@ -25,6 +25,7 @@ export interface WagerTransactionRecord {
   currency: string;
   referenceExternalTransactionId: string | null;
   referenceTransactionId: string | null;
+  correlationId: string | null;
   status: string;
   failureCode: string | null;
   observedBalance: string | null;
@@ -83,6 +84,7 @@ export const WagerTransactionSchema = new EntitySchema<WagerTransactionRecord>({
     currency,
     referenceExternalTransactionId: { type: 'text', nullable: true },
     referenceTransactionId: { type: 'uuid', nullable: true },
+    correlationId: { type: 'text', nullable: true },
     status: { type: 'text' },
     failureCode: { type: 'text', nullable: true },
     observedBalance: { ...money, nullable: true },

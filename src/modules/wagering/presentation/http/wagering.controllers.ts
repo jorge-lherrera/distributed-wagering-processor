@@ -31,23 +31,30 @@ import type { TransactionResult, TransactionView, WalletView } from '../../appli
 import { WagerTransactionStatus } from '../../domain/transaction/wager-transaction-kind';
 import { toWagerTransactionInput } from '../wager-input.mapper';
 import {
+  IDEMPOTENCY_KEY_MAX,
+  idempotencyKeySchema,
   identifierSchema,
   moneySchema,
+  uuidSchema,
   type WagerTransactionData,
   wagerTransactionDataSchema,
 } from '../wagering.contracts';
 
-const IDEMPOTENCY_KEY_MAX = 255;
 const uuidPipe = new ParseUUIDPipe();
 
 const openWalletSchema = z.strictObject({
-  playerId: z.uuid(),
+  playerId: uuidSchema,
   initialBalance: moneySchema,
 });
 
+const emptyAsMissing = (value: unknown): unknown => (value === '' ? undefined : value);
+
 const ledgerQuerySchema = z.strictObject({
-  cursor: z.string().min(1).max(256).optional(),
-  limit: z.coerce.number().int().min(1).max(LEDGER_PAGE_MAX).default(LEDGER_PAGE_DEFAULT),
+  cursor: z.preprocess(emptyAsMissing, z.string().min(1).max(256).optional()),
+  limit: z.preprocess(
+    emptyAsMissing,
+    z.coerce.number().int().min(1).max(LEDGER_PAGE_MAX).default(LEDGER_PAGE_DEFAULT),
+  ),
 });
 
 const STATUS_BY_RESULT: Readonly<Record<WagerTransactionStatus, number>> = {
@@ -122,8 +129,8 @@ export class WageringTransactionsController {
     @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
   ): Promise<TransactionResult> {
-    const key = idempotencyKey?.trim();
-    if (key === undefined || key.length === 0 || key.length > IDEMPOTENCY_KEY_MAX) {
+    const key = idempotencyKeySchema.safeParse(idempotencyKey);
+    if (!key.success) {
       throw new InvalidRequestError(
         'IDEMPOTENCY_KEY_REQUIRED',
         `Idempotency-Key header is required (1-${IDEMPOTENCY_KEY_MAX} characters)`,
@@ -132,7 +139,7 @@ export class WageringTransactionsController {
     const correlationId = correlationIdOf(request);
     const outcome = await this.processTransaction.execute({
       ...toWagerTransactionInput(body),
-      idempotencyKey: key,
+      idempotencyKey: key.data,
       correlationId,
       causationId: undefined,
       channel: 'http',

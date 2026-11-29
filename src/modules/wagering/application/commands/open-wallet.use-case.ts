@@ -83,6 +83,7 @@ export class OpenWalletUseCase {
           money: command.initialBalance.toJSON(),
         }),
         at: now,
+        correlationId: command.correlationId,
       });
       opening.markProcessed(undefined, now, wallet.balance);
       await this.transactions.insert(opening);

@@ -7,7 +7,19 @@ import type { TestQueues } from './queues';
 const ROOT = resolve(import.meta.dir, '..', '..');
 const LOG_DIR = join(ROOT, 'tmp', 'test-logs');
 const STARTUP_TIMEOUT_MS = 30_000;
-let nextPort = 3400 + Math.floor(Math.random() * 400);
+const LAUNCH_ATTEMPTS = 3;
+
+async function freePort(): Promise<number> {
+  const probe = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response(null) });
+  const port = probe.port;
+  await probe.stop(true);
+  if (port === undefined) {
+    throw new Error('could not reserve a free port');
+  }
+  return port;
+}
+
+class PortInUseError extends Error {}
 
 export interface InstanceOptions {
   name: string;
@@ -18,17 +30,26 @@ export interface InstanceOptions {
 
 export class AppInstance {
   private process: Subprocess | undefined;
-  readonly port: number;
+  private logPath = '';
+  private currentPort = 0;
 
-  private constructor(private readonly options: InstanceOptions) {
-    nextPort += 1;
-    this.port = nextPort;
-  }
+  private constructor(private readonly options: InstanceOptions) {}
 
   static async start(options: InstanceOptions): Promise<AppInstance> {
     const instance = new AppInstance(options);
     await instance.launch();
     return instance;
+  }
+
+  static async spawnExpectingExit(options: InstanceOptions): Promise<AppInstance> {
+    const instance = new AppInstance(options);
+    instance.currentPort = await freePort();
+    instance.spawn({});
+    return instance;
+  }
+
+  get port(): number {
+    return this.currentPort;
   }
 
   get baseUrl(): string {
@@ -40,8 +61,27 @@ export class AppInstance {
   }
 
   async launch(extraEnv: Record<string, string> = {}): Promise<void> {
+    if (this.currentPort === 0) {
+      this.currentPort = await freePort();
+    }
+    for (let attempt = 1; ; attempt += 1) {
+      this.spawn(extraEnv);
+      try {
+        await this.waitUntilReady();
+        return;
+      } catch (error) {
+        if (!(error instanceof PortInUseError) || attempt >= LAUNCH_ATTEMPTS) {
+          throw error;
+        }
+        this.currentPort = await freePort();
+      }
+    }
+  }
+
+  private spawn(extraEnv: Record<string, string>): void {
     mkdirSync(LOG_DIR, { recursive: true });
-    const logFile = Bun.file(join(LOG_DIR, `${this.options.name}-${this.port}-${Date.now()}.log`));
+    this.logPath = join(LOG_DIR, `${this.options.name}-${this.port}-${Date.now()}.log`);
+    const logFile = Bun.file(this.logPath);
     this.process = Bun.spawn(['bun', 'src/main.ts'], {
       cwd: ROOT,
       env: {
@@ -66,7 +106,10 @@ export class AppInstance {
       stdout: logFile,
       stderr: logFile,
     });
-    await this.waitUntilReady();
+  }
+
+  async log(): Promise<string> {
+    return this.logPath === '' ? '' : Bun.file(this.logPath).text();
   }
 
   async stop(): Promise<number> {
@@ -110,6 +153,9 @@ export class AppInstance {
   private async probeReady(): Promise<boolean> {
     const exitCode = this.process?.exitCode;
     if (exitCode !== null && exitCode !== undefined) {
+      if ((await this.log()).includes('EADDRINUSE')) {
+        throw new PortInUseError(`${this.options.name} could not bind port ${this.port}`);
+      }
       throw new Error(`${this.options.name} exited during startup (${exitCode})`);
     }
     try {
